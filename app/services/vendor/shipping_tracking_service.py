@@ -282,9 +282,9 @@ def advance_vendor_shipment(
             old_value={"status": current_status},
             new_value={"status": new_status},
             metadata={"entity_name": "Shipment"},
+            notify_admins=False,
         )
     if new_status in {"shipped", "delivered"}:
-        admin_notification_sent = False
         for item in linked_order_items or []:
             previous_item_status = str(item.get("status") or "")
             if previous_item_status == new_status:
@@ -305,12 +305,13 @@ def advance_vendor_shipment(
                 vendor_id=vendor_id,
                 order_item_id=str(item["id"]),
                 notes=f"Shipment status changed to {new_status}.",
-                notify_admins=not admin_notification_sent,
+                notify_admins=False,
                 actor_name=str(
                     (vendor_context.get("profile") or {}).get("full_name")
                     or getattr(vendor_context.get("user"), "email", "")
                     or "Unknown user"
                 ),
+                vendor_context=vendor_context,
                 vendor_name=str(
                     (vendor_context.get("vendor") or {}).get("business_name")
                     or (vendor_context.get("vendor") or {}).get("legal_name")
@@ -322,7 +323,6 @@ def advance_vendor_shipment(
                     else str(item.get("product_name") or "Order item")
                 ),
             )
-            admin_notification_sent = True
 
     # --------------------------------------------------------
     # RETURN THE LATEST SHIPMENT

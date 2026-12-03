@@ -4,6 +4,7 @@ from fastapi import (
     Depends,
     Header,
     HTTPException,
+    Request,
     status,
 )
 
@@ -29,6 +30,7 @@ from app.core.supabase import (
 
 
 async def get_current_vendor(
+    request: Request,
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
 
@@ -253,7 +255,7 @@ async def get_current_vendor(
             detail="Vendor business is inactive.",
         )
 
-    return {
+    vendor_context = {
         "user": user,
         "user_id": user_id,
         "profile": profile,
@@ -261,6 +263,8 @@ async def get_current_vendor(
         "vendor": vendor,
         "vendor_id": vendor_id,
     }
+    request.state.vendor_context = vendor_context
+    return vendor_context
 
 
 # ============================================================

@@ -847,6 +847,20 @@ def archive_product(product_id: UUID, current_admin):
         if not existing.data:
             raise HTTPException(404, "Product not found")
 
+        existing_status = str(
+            existing.data.get("status") or ""
+        ).strip().lower()
+        if existing_status == "deleted":
+            raise HTTPException(
+                409,
+                "Deleted products cannot be archived.",
+            )
+        if existing_status == "archived":
+            return {
+                "message": "Product is already archived.",
+                "product": existing.data,
+            }
+
         result = (
             supabase.table("products")
             .update(
@@ -885,6 +899,10 @@ def archive_product(product_id: UUID, current_admin):
         raise
 
     except Exception as exc:
+        logger.exception(
+            "Unable to archive product %s",
+            product_id,
+        )
         raise HTTPException(
             500,
             "Unable to archive product",

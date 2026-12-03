@@ -419,6 +419,7 @@ def get_vendor_order_fulfillment(
         "status_history": get_order_status_history(
             order_id=order_id,
             vendor_id=vendor_id,
+            order_level_only=True,
         ),
 
         "fulfillment_summary": {
@@ -677,7 +678,7 @@ def bulk_update_vendor_order_status(
             or vendor.get("legal_name")
             or "Unknown business"
         )
-        for index, item in enumerate(changed_items):
+        for item in changed_items:
             previous_status = items_by_id[str(item["id"])].get("status")
             record_order_status(
                 order_id=order_id,
@@ -694,8 +695,9 @@ def bulk_update_vendor_order_status(
                     f"Order item status changed to "
                     f"{item.get('status') or requested_status}."
                 ),
-                notify_admins=index == 0,
+                notify_admins=False,
                 actor_name=actor_name,
+                vendor_context=vendor_context,
                 vendor_name=vendor_name,
                 entity_name=(
                     f"{len(changed_items)} order items"

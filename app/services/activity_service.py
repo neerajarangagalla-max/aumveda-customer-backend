@@ -18,16 +18,31 @@ VENDOR_ACTIVITY_PERMISSIONS = {
         "product_variant_updated",
         "product_variant_activated",
         "product_variant_deactivated",
+        "vendor_product_action",
     },
     "inventory.view": {
         "inventory_stock_updated",
+        "vendor_inventory_action",
     },
     "orders.view": {
         "order_item_status_changed",
+        "vendor_order_action",
+        "vendor_return_action",
     },
     "shipping.view": {
         "shipment_created",
         "shipment_status_changed",
+        "vendor_shipping_action",
+    },
+    "team.manage": {
+        "vendor_team_action",
+        "vendor_security_action",
+    },
+    "business.manage": {
+        "vendor_business_action",
+    },
+    "dashboard.view": {
+        "vendor_notification_action",
     },
 }
 
@@ -100,6 +115,7 @@ def record_vendor_activity(
     old_value: dict[str, Any] | None = None,
     new_value: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    notify_admins: bool = True,
 ) -> dict[str, Any]:
     actor = _actor_from_vendor_context(vendor_context)
     profile = vendor_context.get("profile") or {}
@@ -114,6 +130,8 @@ def record_vendor_activity(
         or vendor.get("legal_name")
         or "Unknown business"
     )
+    if actor["actor_role"] == "owner":
+        actor_name = vendor_name
 
     try:
         result = (
@@ -145,17 +163,19 @@ def record_vendor_activity(
             ),
         ) from exc
 
-    _notify_admins(
-        actor_name=actor_name,
-        actor_role=actor["actor_role"],
-        vendor_name=vendor_name,
-        activity_type=activity_type,
-        entity_name=str(
-            (metadata or {}).get("entity_name")
-            or entity_type.replace("_", " ")
-        ),
-        reference_id=str(rows[0].get("id") or "") or None,
-    )
+    vendor_context["_activity_logged_for_request"] = True
+    if notify_admins:
+        _notify_admins(
+            actor_name=actor_name,
+            actor_role=actor["actor_role"],
+            vendor_name=vendor_name,
+            activity_type=activity_type,
+            entity_name=str(
+                (metadata or {}).get("entity_name")
+                or entity_type.replace("_", " ")
+            ),
+            reference_id=str(rows[0].get("id") or "") or None,
+        )
     return rows[0]
 
 
@@ -215,7 +235,25 @@ def record_order_status(
     actor_name: str | None = None,
     vendor_name: str | None = None,
     entity_name: str | None = None,
+    vendor_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if (
+        not isinstance(status, str)
+        or not status.strip()
+        or status.strip().lower() in {"none", "null", "unknown"}
+    ):
+        logger.error(
+            "Refusing to record order status without a valid target status"
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "The action may have completed, but its history could "
+                "not be recorded because the resulting status was invalid."
+            ),
+        )
+
+    status = status.strip()
     record = {
         "order_id": order_id,
         "status": status,
@@ -247,9 +285,19 @@ def record_order_status(
             ),
         ) from exc
 
+    if vendor_context is not None:
+        vendor_context["_activity_logged_for_request"] = True
+
     if notify_admins:
+        notification_actor_name = actor_name or "Unknown user"
+        if actor_type == "vendor" or (
+            actor_role and actor_role.strip().lower() == "owner"
+        ):
+            notification_actor_name = (
+                vendor_name or notification_actor_name
+            )
         _notify_admins(
-            actor_name=actor_name or "Unknown user",
+            actor_name=notification_actor_name,
             actor_role=actor_role or "vendor staff",
             vendor_name=vendor_name or "Unknown business",
             activity_type="order_item_status_changed",
@@ -282,6 +330,21 @@ def _fetch_by_ids(
             status_code=503,
             detail="Unable to resolve activity details.",
         ) from exc
+
+
+def _meaningful_person_name(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+
+    name = value.strip()
+    if not name or name.lower() in {
+        "customer",
+        "unknown",
+        "unknown user",
+        "vendor staff",
+    }:
+        return None
+    return name
 
 
 def enrich_activity_rows(
@@ -326,9 +389,6 @@ def enrich_activity_rows(
         if row.get("entity_type") == "shipment" and row.get("entity_id")
     }
 
-    profiles = _fetch_by_ids(
-        "profiles", "id,full_name,role", "id", actor_ids
-    )
     vendors = _fetch_by_ids(
         "vendors", "id,business_name,legal_name", "id", vendor_ids
     )
@@ -347,7 +407,44 @@ def enrich_activity_rows(
         if row.get("order_id")
     )
     orders = _fetch_by_ids(
-        "orders", "id,order_number", "id", order_ids
+        "orders",
+        "id,order_number,customer_id,shipping_address",
+        "id",
+        order_ids,
+    )
+    order_by_id = {str(row["id"]): row for row in orders}
+    initial_order_ids = {
+        str(row.get("entity_id") or row.get("order_id"))
+        for row in records
+        if (
+            not row.get("actor_id")
+            and not row.get("changed_by")
+            and row.get("entity_type") == "order"
+            and str(row.get("status") or "").strip().lower()
+            in {"placed", "pending"}
+        )
+    }
+    actor_ids.update(
+        str(order_by_id[order_id]["customer_id"])
+        for order_id in initial_order_ids
+        if (
+            order_id in order_by_id
+            and order_by_id[order_id].get("customer_id")
+        )
+    )
+    memberships = _fetch_by_ids(
+        "vendor_members",
+        "vendor_id,user_id,member_role",
+        "user_id",
+        actor_ids,
+    )
+    memberships_by_user_id: dict[str, list[dict[str, Any]]] = {}
+    for membership in memberships:
+        user_id = str(membership.get("user_id") or "")
+        memberships_by_user_id.setdefault(user_id, []).append(membership)
+
+    profiles = _fetch_by_ids(
+        "profiles", "id,full_name,role", "id", actor_ids
     )
     order_items = _fetch_by_ids(
         "order_items",
@@ -367,11 +464,16 @@ def enrich_activity_rows(
     vendor_by_id = {str(row["id"]): row for row in vendors}
     product_by_id = {str(row["id"]): row for row in products}
     variant_by_id = {str(row["id"]): row for row in variants}
-    order_by_id = {str(row["id"]): row for row in orders}
     item_by_id = {str(row["id"]): row for row in order_items}
     shipment_by_id = {str(row["id"]): row for row in shipments}
 
     inferred_vendor_ids = set(vendor_ids)
+    inferred_vendor_ids.update(actor_ids)
+    inferred_vendor_ids.update(
+        str(membership["vendor_id"])
+        for membership in memberships
+        if membership.get("vendor_id")
+    )
     for product in products:
         if product.get("vendor_id"):
             inferred_vendor_ids.add(str(product["vendor_id"]))
@@ -393,21 +495,7 @@ def enrich_activity_rows(
 
     enriched = []
     for row in records:
-        actor_id = str(row.get("actor_id") or row.get("changed_by") or "")
-        profile = profile_by_id.get(actor_id, {})
-        actor_role = row.get("actor_role") or profile.get("role")
-        actor_type = row.get("actor_type")
-        if not actor_type:
-            actor_type = (
-                "admin"
-                if profile.get("role") == "admin"
-                else "vendor"
-                if actor_role == "owner"
-                else "vendor_staff"
-                if profile.get("role") == "vendor"
-                else "unknown"
-            )
-
+        stored_actor_id = row.get("actor_id") or row.get("changed_by")
         entity_type = row.get("entity_type") or (
             "order_item" if row.get("order_item_id") else "order"
         )
@@ -419,6 +507,23 @@ def enrich_activity_rows(
         )
         order_item = item_by_id.get(str(row.get("order_item_id") or ""))
         shipment = shipment_by_id.get(entity_id)
+        status = row.get("status")
+        order = order_by_id.get(entity_id, {}) if entity_type == "order" else {}
+        is_customer_order_creation = (
+            not stored_actor_id
+            and entity_type == "order"
+            and str(status or "").strip().lower() in {"placed", "pending"}
+        )
+        actor_id = str(
+            stored_actor_id
+            or (
+                order.get("customer_id")
+                if is_customer_order_creation
+                else ""
+            )
+            or ""
+        )
+        profile = profile_by_id.get(actor_id, {})
         product = product_by_id.get(entity_id)
         variant = variant_by_id.get(entity_id)
         if variant:
@@ -438,7 +543,6 @@ def enrich_activity_rows(
                 product.get("name") if product else "Product variant"
             )
         elif entity_type == "order":
-            order = order_by_id.get(entity_id, {})
             entity_name = order.get("order_number") or "Order"
         elif shipment:
             entity_name = "Shipment"
@@ -467,6 +571,25 @@ def enrich_activity_rows(
             or (shipment or {}).get("vendor_id")
             or ""
         )
+        actor_memberships = memberships_by_user_id.get(actor_id, [])
+        membership = next(
+            (
+                candidate
+                for candidate in actor_memberships
+                if linked_vendor_id
+                and str(candidate.get("vendor_id") or "") == linked_vendor_id
+            ),
+            (
+                actor_memberships[0]
+                if not linked_vendor_id and len(actor_memberships) == 1
+                else {}
+            ),
+        )
+        linked_vendor_id = (
+            linked_vendor_id
+            or str(membership.get("vendor_id") or "")
+            or (actor_id if actor_id in vendor_by_id else "")
+        )
         event_vendor_ids = (
             {linked_vendor_id}
             if linked_vendor_id
@@ -492,6 +615,44 @@ def enrich_activity_rows(
             for vendor_id in sorted(event_vendor_ids)
         ]
         vendor = vendor_by_id.get(linked_vendor_id, {})
+        member_role = str(
+            membership.get("member_role") or ""
+        ).strip().lower()
+        profile_role = str(profile.get("role") or "").strip().lower()
+        stored_actor_role = str(row.get("actor_role") or "").strip()
+        if stored_actor_role.lower() in {"unknown", "none", "null"}:
+            stored_actor_role = ""
+        actor_role = (
+            stored_actor_role
+            or (
+                "customer"
+                if is_customer_order_creation
+                else member_role or profile_role
+            )
+        )
+        stored_actor_type = str(row.get("actor_type") or "").strip().lower()
+        actor_type = (
+            stored_actor_type
+            if stored_actor_type
+            in {"admin", "customer", "vendor", "vendor_staff"}
+            else "customer"
+            if is_customer_order_creation or actor_role == "customer"
+            else "admin"
+            if profile_role == "admin" or actor_role == "admin"
+            else "vendor"
+            if (
+                actor_id == linked_vendor_id
+                or member_role == "owner"
+                or actor_role == "owner"
+            )
+            else "vendor_staff"
+            if (
+                bool(membership)
+                or profile_role in {"vendor", "vendor_staff"}
+                or actor_role in {"staff", "vendor_staff"}
+            )
+            else "unknown"
+        )
 
         activity_type = row.get("activity_type") or (
             "order_item_status_changed"
@@ -499,7 +660,40 @@ def enrich_activity_rows(
             else "order_status_changed"
         )
         previous_status = row.get("previous_status")
-        status = row.get("status")
+        profile_name = _meaningful_person_name(profile.get("full_name"))
+        if actor_type == "vendor" or (
+            actor_role and str(actor_role).strip().lower() == "owner"
+        ):
+            associated_vendor_name = (
+                event_vendors[0].get("name")
+                if len(event_vendors) == 1
+                else None
+            )
+            actor_name = (
+                vendor.get("business_name")
+                or vendor.get("legal_name")
+                or associated_vendor_name
+                or "Unknown business"
+            )
+        elif actor_type == "customer":
+            shipping_address = (
+                order.get("shipping_address")
+                if isinstance(order.get("shipping_address"), dict)
+                else {}
+            )
+            actor_name = (
+                profile_name
+                or _meaningful_person_name(
+                    shipping_address.get("recipient_name")
+                )
+                or "Customer"
+            )
+        else:
+            actor_name = profile_name or {
+                "admin": "Admin",
+                "vendor_staff": "Vendor staff",
+                "customer": "Customer",
+            }.get(actor_type, "Unknown user")
         enriched.append({
             "id": str(row.get("id") or ""),
             "activity_type": activity_type,
@@ -513,10 +707,14 @@ def enrich_activity_rows(
             "new_value": row.get("new_value") or (
                 {"status": status} if status else None
             ),
+            "previous_status": previous_status,
+            "status": status,
+            "from_status": previous_status,
+            "to_status": status,
             "notes": row.get("notes"),
             "actor": {
                 "id": actor_id or None,
-                "name": profile.get("full_name") or "Unknown user",
+                "name": actor_name,
                 "type": actor_type,
                 "role": actor_role or actor_type,
             },
@@ -534,9 +732,37 @@ def enrich_activity_rows(
     return enriched
 
 
+def _fill_missing_previous_statuses(
+    records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    previous_by_entity: dict[tuple[str, str], str] = {}
+    ordered_records = sorted(
+        records,
+        key=lambda row: str(row.get("created_at") or ""),
+    )
+    for row in ordered_records:
+        order_id = str(row.get("order_id") or "")
+        order_item_id = str(row.get("order_item_id") or "")
+        key = (order_id, order_item_id)
+        previous_status = row.get("previous_status")
+        status = row.get("status")
+
+        if not previous_status and key in previous_by_entity:
+            row["previous_status"] = previous_by_entity[key]
+
+        if (
+            isinstance(status, str)
+            and status.strip()
+            and status.strip().lower() not in {"none", "null", "unknown"}
+        ):
+            previous_by_entity[key] = status.strip()
+    return records
+
+
 def get_order_status_history(
     order_id: str,
     vendor_id: str | None = None,
+    order_level_only: bool = False,
 ) -> list[dict[str, Any]]:
     try:
         query = (
@@ -561,6 +787,10 @@ def get_order_status_history(
             or str(row.get("vendor_id")) == str(vendor_id)
         ]
 
+    if order_level_only:
+        rows = [row for row in rows if not row.get("order_item_id")]
+
+    rows = _fill_missing_previous_statuses(rows)
     enriched = enrich_activity_rows(rows)
     if vendor_id:
         for row in enriched:
@@ -653,6 +883,7 @@ def get_activity_feed(
             detail="Unable to load activity.",
         ) from exc
 
+    history = _fill_missing_previous_statuses(history)
     combined = activities + history
     combined.sort(
         key=lambda row: str(row.get("created_at") or ""),

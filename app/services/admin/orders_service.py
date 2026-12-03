@@ -9,7 +9,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
 from app.core.security import get_current_admin
-from app.core.supabase import supabase
+from app.core.supabase import supabase, supabase_admin
 from app.services.customer_notifications import create_customer_notification
 from app.services.activity_service import (
     get_order_status_history,
@@ -18,6 +18,20 @@ from app.services.activity_service import (
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def _get_order_customer_email(customer_id: str) -> str | None:
+    try:
+        response = supabase_admin.auth.admin.get_user_by_id(customer_id)
+        auth_user = getattr(response, "user", None)
+        email = getattr(auth_user, "email", None)
+        return str(email).strip().lower() if email else None
+    except Exception as exc:
+        logger.exception("Unable to retrieve order customer email")
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to retrieve order customer details.",
+        ) from exc
 
 
 
@@ -50,7 +64,11 @@ ALLOWED_ORDER_TRANSITIONS = {
 }
 
 
-def add_order_item_products(orders: list[dict]) -> list[dict]:
+def add_order_item_products(
+    orders: list[dict],
+    *,
+    include_customer_email: bool = False,
+) -> list[dict]:
     if not orders:
         return orders
 
@@ -84,7 +102,7 @@ def add_order_item_products(orders: list[dict]) -> list[dict]:
     if customer_ids:
         customers_result = (
             supabase.table("profiles")
-            .select("id, full_name")
+            .select("id, full_name, phone")
             .in_("id", customer_ids)
             .execute()
         )
@@ -190,7 +208,27 @@ def add_order_item_products(orders: list[dict]) -> list[dict]:
         customer = customers_by_id.get(
             str(order.get("customer_id") or "")
         ) or {}
-        order["customer_name"] = customer.get("full_name")
+        shipping_address = order.get("shipping_address")
+        if not isinstance(shipping_address, dict):
+            shipping_address = {}
+        profile_name = str(customer.get("full_name") or "").strip()
+        if profile_name.lower() in {
+            "customer",
+            "unknown",
+            "unknown user",
+        }:
+            profile_name = ""
+        address_name = str(
+            shipping_address.get("recipient_name") or ""
+        ).strip()
+        order["customer_name"] = profile_name or address_name or None
+        order["customer_phone"] = (
+            customer.get("phone") or shipping_address.get("phone")
+        )
+        if include_customer_email and order.get("customer_id"):
+            order["customer_email"] = _get_order_customer_email(
+                str(order["customer_id"])
+            )
         order["order_items"] = items_by_order_id.get(
             str(order.get("id")),
             [],
@@ -252,8 +290,14 @@ def get_order(order_id: str):
         if not result.data:
             raise HTTPException(status_code=404, detail="Order not found")
 
-        order = add_order_item_products([result.data])[0]
-        order["status_history"] = get_order_status_history(order_id)
+        order = add_order_item_products(
+            [result.data],
+            include_customer_email=True,
+        )[0]
+        order["status_history"] = get_order_status_history(
+            order_id,
+            order_level_only=True,
+        )
         return order
     except HTTPException:
         raise

@@ -516,15 +516,36 @@ def update_vendor_order_item_status(
         order_item_id,
     )
 
-    previous_item_status = result.get(
-        "previous_item_status",
-        current_status,
+    reported_previous_status = result.get("previous_item_status")
+    previous_item_status = (
+        reported_previous_status.strip().lower()
+        if isinstance(reported_previous_status, str)
+        and reported_previous_status.strip()
+        else current_status
     )
-    updated_item_status = result.get(
-        "item_status",
-        requested_status,
-    )
-    if result.get("item_changed"):
+    persisted_status = updated_item.get("status")
+    reported_status = result.get("item_status")
+    candidate_status = persisted_status or reported_status
+    if (
+        not isinstance(candidate_status, str)
+        or not candidate_status.strip()
+        or candidate_status.strip().lower() in {
+            "none",
+            "null",
+            "unknown",
+        }
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "The order item may have changed, but its resulting "
+                "status could not be verified."
+            ),
+        )
+
+    updated_item_status = candidate_status.strip().lower()
+    item_changed = previous_item_status != updated_item_status
+    if item_changed:
         profile = vendor_context.get("profile") or {}
         vendor = vendor_context.get("vendor") or {}
         user = vendor_context.get("user")
@@ -544,12 +565,21 @@ def update_vendor_order_item_status(
             vendor_id=str(vendor_id),
             order_item_id=str(order_item_id),
             notes=f"Order item status changed to {updated_item_status}.",
-            notify_admins=True,
+            notify_admins=False,
             actor_name=str(
-                profile.get("full_name")
-                or getattr(user, "email", "")
-                or "Unknown user"
+                (
+                    vendor.get("business_name")
+                    or vendor.get("legal_name")
+                    or "Unknown business"
+                )
+                if role.lower() == "owner"
+                else (
+                    profile.get("full_name")
+                    or getattr(user, "email", "")
+                    or "Unknown user"
+                )
             ),
+            vendor_context=vendor_context,
             vendor_name=str(
                 vendor.get("business_name")
                 or vendor.get("legal_name")
@@ -565,7 +595,7 @@ def update_vendor_order_item_status(
     return {
         "message": (
             "Order item status updated successfully."
-            if result.get("item_changed")
+            if item_changed
             else "Order status synchronized successfully."
         ),
         "previous_status": previous_item_status,
@@ -578,10 +608,7 @@ def update_vendor_order_item_status(
         "order_status": result.get(
             "order_status"
         ),
-        "item_changed": result.get(
-            "item_changed",
-            False,
-        ),
+        "item_changed": item_changed,
         "order_changed": result.get(
             "order_changed",
             False,
