@@ -1,0 +1,1155 @@
+import logging
+from fastapi.responses import Response
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+from io import BytesIO
+from typing import Literal
+from uuid import UUID
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    status,
+)
+
+from fastapi.security import (
+    HTTPAuthorizationCredentials,
+    HTTPBearer,
+)
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+from decimal import Decimal
+
+from app.services.customer.orders_service import (
+    create_admin_order_notification as notify_admin_order,
+    create_buy_now_order_rpc,
+    create_order_rpc,
+    execute_supabase_read as run_supabase_read,
+    get_buy_again,
+    get_created_order,
+    get_customer_cart_subtotal as load_customer_cart_subtotal,
+    get_customer_profile,
+    get_invoice_data,
+    get_order_detail,
+    get_order_list,
+    list_available_coupons,
+    validate_access_token,
+    validate_coupon_rpc,
+)
+from app.services.customer_notifications import create_customer_notification
+
+
+# ============================================================
+# ROUTER
+# ============================================================
+
+router = APIRouter(
+    prefix="/orders",
+    tags=["Orders"],
+)
+
+logger = logging.getLogger(__name__)
+
+security = HTTPBearer(
+    auto_error=False
+)
+
+
+# ============================================================
+# REQUEST MODELS
+# ============================================================
+
+class CreateOrderRequest(BaseModel):
+    address_id: UUID
+    payment_method: Literal["cod", "online"] = "cod"
+    coupon_code: str | None = Field(default=None, min_length=3, max_length=40)
+    coupon_placement: Literal["cart", "checkout"] | None = None
+
+    @field_validator("coupon_code")
+    @classmethod
+    def normalize_coupon_code(cls, value: str | None) -> str | None:
+        return value.strip().upper() if value else None
+
+
+class ValidateCouponRequest(BaseModel):
+    code: str = Field(min_length=3, max_length=40)
+    placement: Literal["cart", "checkout"]
+    variant_id: UUID | None = None
+    quantity: int | None = Field(default=None, ge=1, le=100)
+
+    @field_validator("code")
+    @classmethod
+    def normalize_code(cls, value: str) -> str:
+        return value.strip().upper()
+
+    @model_validator(mode="after")
+    def validate_context(self):
+        if bool(self.variant_id) != bool(self.quantity):
+            raise ValueError("Variant and quantity must be provided together.")
+        if self.variant_id and self.placement != "checkout":
+            raise ValueError("Buy Now coupons are only available at checkout.")
+        return self
+
+
+class AvailableCouponsRequest(BaseModel):
+    placement: Literal["cart", "checkout"]
+    variant_id: UUID | None = None
+    quantity: int | None = Field(default=None, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def validate_context(self):
+        if bool(self.variant_id) != bool(self.quantity):
+            raise ValueError("Variant and quantity must be provided together.")
+        if self.variant_id and self.placement != "checkout":
+            raise ValueError("Buy Now coupons are only available at checkout.")
+        return self
+
+
+class CreateBuyNowOrderRequest(BaseModel):
+    address_id: UUID
+    variant_id: UUID
+    quantity: int = Field(ge=1, le=100)
+    payment_method: Literal["cod"] = "cod"
+    coupon_code: str | None = Field(default=None, min_length=3, max_length=40)
+    coupon_placement: Literal["cart", "checkout"] | None = None
+
+    @field_validator("coupon_code")
+    @classmethod
+    def normalize_coupon_code(cls, value: str | None) -> str | None:
+        return value.strip().upper() if value else None
+
+    @model_validator(mode="after")
+    def validate_coupon_pair(self):
+        if bool(self.coupon_code) != bool(self.coupon_placement):
+            raise ValueError("Coupon code and placement must be provided together.")
+        if self.coupon_code and self.coupon_placement != "checkout":
+            raise ValueError("Buy Now coupons must use checkout placement.")
+        return self
+
+
+# ============================================================
+# AUTHENTICATION
+# ============================================================
+
+def get_current_customer_id(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+) -> str:
+
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+            headers={
+                "WWW-Authenticate": "Bearer"
+            },
+        )
+
+    if credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication scheme.",
+            headers={
+                "WWW-Authenticate": "Bearer"
+            },
+        )
+
+    access_token = credentials.credentials
+
+    try:
+        auth_response = (
+            validate_access_token(access_token)
+        )
+
+        user = getattr(
+            auth_response,
+            "user",
+            None,
+        )
+
+        user_id = getattr(
+            user,
+            "id",
+            None,
+        )
+
+    except Exception as error:
+        logger.exception(
+            "Supabase access token validation failed: %s",
+            str(error),
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token.",
+            headers={
+                "WWW-Authenticate": "Bearer"
+            },
+        )
+
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token.",
+            headers={
+                "WWW-Authenticate": "Bearer"
+            },
+        )
+
+    try:
+        profile_response = get_customer_profile(user_id)
+
+    except Exception as error:
+        logger.exception(
+            "Failed to load customer profile: %s",
+            str(error),
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to verify customer profile.",
+        )
+
+    profiles = profile_response.data or []
+
+    if not profiles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Customer profile not found.",
+        )
+
+    profile = profiles[0]
+
+    if profile.get("role") != "customer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account is not a customer account.",
+        )
+
+    if profile.get("is_active") is False:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Customer account is inactive.",
+        )
+
+    return str(user_id)
+
+
+# ============================================================
+# CREATE CART ORDER
+# ============================================================
+
+def get_customer_cart_subtotal(customer_id: str) -> Decimal:
+    return load_customer_cart_subtotal(customer_id)
+
+
+@router.post("/coupons/validate")
+def validate_customer_coupon(
+    payload: ValidateCouponRequest,
+    customer_id: str = Depends(get_current_customer_id),
+):
+    try:
+        response = validate_coupon_rpc(
+            customer_id,
+            payload.code,
+            payload.placement,
+            str(payload.variant_id) if payload.variant_id else None,
+            payload.quantity,
+        )
+
+        quote = response.data
+        if isinstance(quote, list):
+            quote = quote[0] if quote else None
+
+        if not isinstance(quote, dict):
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Coupon validation returned no data.",
+            )
+
+        if quote.get("valid") is not True:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=quote.get("message") or "This coupon cannot be applied.",
+            )
+
+        return {
+            "status": "success",
+            "data": quote,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        logger.exception("Failed to validate coupon")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to validate this coupon. Please try again.",
+        ) from error
+
+
+@router.post("/coupons/available")
+def get_available_customer_coupons(
+    payload: AvailableCouponsRequest,
+    customer_id: str = Depends(get_current_customer_id),
+):
+    try:
+        coupons = list_available_coupons(payload.placement)
+
+        cart_subtotal = (
+            get_customer_cart_subtotal(customer_id)
+            if not payload.variant_id
+            else None
+        )
+        available = []
+
+        for coupon in coupons:
+            if payload.variant_id:
+                quote_response = validate_coupon_rpc(
+                    customer_id, coupon["code"], payload.placement,
+                    str(payload.variant_id), payload.quantity
+                )
+            else:
+                quote_response = validate_coupon_rpc(
+                    customer_id, coupon["code"], payload.placement,
+                    None, None, cart_subtotal
+                )
+
+            quote = quote_response.data
+            if isinstance(quote, list):
+                quote = quote[0] if quote else None
+
+            if isinstance(quote, dict) and quote.get("valid") is True:
+                available.append({**coupon, **quote})
+
+        return {
+            "status": "success",
+            "count": len(available),
+            "data": available,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        logger.exception("Failed to retrieve eligible customer coupons")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to retrieve eligible coupons. Please try again.",
+        ) from error
+
+
+@router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+)
+def create_order(
+    payload: CreateOrderRequest,
+    customer_id: str = Depends(get_current_customer_id),
+):
+    if bool(payload.coupon_code) != bool(payload.coupon_placement):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Coupon code and placement must be provided together.",
+        )
+
+    try:
+        response = create_order_rpc(
+            customer_id, payload.model_dump()
+        )
+
+        order = response.data
+
+        if not order:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Order creation returned no data.",
+            )
+
+        if isinstance(order, list):
+            if not order:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Unable to create order. Please try again.",
+                )
+
+            order = order[0]
+
+        create_admin_order_notification(order)
+        create_customer_notification(
+            customer_id=order.get("customer_id"),
+            title="Order placed",
+            message=(
+                f"Your order {order.get('order_number') or order.get('id')} "
+                "was placed successfully."
+            ),
+            notification_type="order_placed",
+            reference_type="order",
+            reference_id=order.get("id"),
+        )
+
+        return {
+            "status": "success",
+            "message": "Order created successfully.",
+            "data": order,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        logger.exception(
+            "Failed to create order"
+        )
+
+        message = str(error)
+        lower_message = message.lower()
+
+        if "cart is empty" in lower_message:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Your cart is empty.",
+            )
+
+        if (
+            "stock" in lower_message
+            or "available" in lower_message
+            or "insufficient" in lower_message
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="One or more items are unavailable or have insufficient stock.",
+            )
+
+        if "address" in lower_message:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="The selected delivery address is invalid.",
+            )
+
+        if "payment method" in lower_message:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid payment method.",
+            )
+
+        if "coupon" in lower_message:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="The selected coupon is invalid or unavailable.",
+            )
+
+        if (
+            "customer profile" in lower_message
+            or "customer account" in lower_message
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="The customer account is unavailable.",
+            )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create order.",
+        )
+
+
+# ============================================================
+# BUY NOW ORDER
+# ============================================================
+# Independent COD order.
+# Does not read or modify the customer's cart.
+# Uses the existing create_buy_now_order RPC.
+# ============================================================
+
+@router.post(
+    "/buy-now",
+    status_code=status.HTTP_201_CREATED,
+)
+def create_buy_now_order(
+    payload: CreateBuyNowOrderRequest,
+    customer_id: str = Depends(get_current_customer_id),
+):
+
+    try:
+        response = create_buy_now_order_rpc(
+            customer_id, payload.model_dump()
+        )
+
+        order = response.data
+
+        if isinstance(order, list):
+            order = order[0] if order else None
+
+        if (
+            not isinstance(order, dict)
+            or order.get("success") is not True
+            or not order.get("order_id")
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Buy Now order was not confirmed.",
+            )
+
+        # Notify admin after successful Buy Now order.
+        # The RPC returns order_id, so fetch the created order
+        # before creating the admin notification.
+        try:
+            order_response = get_created_order(str(order["order_id"]))
+
+            created_order = (
+                order_response.data[0]
+                if order_response.data
+                else None
+            )
+
+            if created_order:
+                create_admin_order_notification(created_order)
+                create_customer_notification(
+                    customer_id=created_order.get("customer_id"),
+                    title="Order placed",
+                    message=(
+                        "Your order "
+                        f"{created_order.get('order_number') or created_order.get('id')} "
+                        "was placed successfully."
+                    ),
+                    notification_type="order_placed",
+                    reference_type="order",
+                    reference_id=created_order.get("id"),
+                )
+
+        except Exception:
+            # Notification failure must never fail the order.
+            logger.exception(
+                "Failed to create admin notification for Buy Now order."
+            )
+
+        return {
+            "status": "success",
+            "message": "Buy Now order created successfully.",
+            "data": order,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+        logger.exception(
+            "Buy Now order creation failed."
+        )
+
+        message = str(error)
+        lower_message = message.lower()
+
+        if any(
+            value in lower_message
+            for value in (
+                "insufficient stock",
+                "unable to reserve inventory",
+                "unavailable",
+                "variant not found",
+                "invalid product price",
+                "stock",
+            )
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "The selected product is unavailable "
+                    "or has insufficient stock."
+                ),
+            )
+
+        if any(
+            value in lower_message
+            for value in (
+                "invalid delivery address",
+                "missing required order information",
+                "address",
+            )
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid delivery address or order information.",
+            )
+
+        if any(
+            value in lower_message
+            for value in (
+                "quantity",
+                "payment method",
+                "cash on delivery",
+            )
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid quantity or payment method.",
+            )
+
+        if "coupon" in lower_message:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="The selected coupon is invalid or unavailable.",
+            )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to create Buy Now order.",
+        )
+
+
+# ============================================================
+# GET ORDERS
+# ============================================================
+
+@router.get("")
+def get_orders(
+    customer_id: str = Depends(get_current_customer_id),
+):
+
+    try:
+        orders = get_order_list(customer_id)
+        return {
+            "status": "success",
+            "count": len(orders),
+            "data": orders,
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to load customer orders")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to load orders.",
+        )
+
+
+# ============================================================
+# SUPABASE READ WITH RETRIES
+# ============================================================
+
+def execute_supabase_read(
+    query,
+    retries=3,
+):
+    return run_supabase_read(query, retries)
+
+
+# ============================================================
+# BUY AGAIN
+# ============================================================
+
+@router.get("/buy-again")
+def get_buy_again_products(
+    customer_id: str = Depends(get_current_customer_id),
+):
+
+    try:
+        products = get_buy_again(customer_id)
+        return {
+            "status": "success",
+            "count": len(products),
+            "data": products,
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to load Buy Again products")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to load previously purchased products.",
+        )
+
+
+# ============================================================
+# DOWNLOAD CUSTOMER INVOICE
+# ============================================================
+
+@router.get("/{order_id}/invoice")
+def download_invoice(
+    order_id: UUID,
+    customer_id: str = Depends(get_current_customer_id),
+):
+
+    try:
+        order, order_items = get_invoice_data(str(order_id), customer_id)
+        if not order:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Order not found.",
+            )
+        if str(order.get("payment_status", "")).lower() != "paid":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invoice is available only for successfully paid orders.",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception(
+            "Failed to generate customer invoice: order_id=%s customer_id=%s",
+            order_id, customer_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to generate invoice. Please try again.",
+        )
+
+    try:
+        pdf_buffer = BytesIO()
+
+        pdf = canvas.Canvas(
+            pdf_buffer,
+            pagesize=A4,
+        )
+
+        page_width, page_height = A4
+
+        left_margin = 40
+        right_margin = page_width - 40
+        y = page_height - 50
+
+        currency = order.get("currency") or "INR"
+
+        def money(value):
+            try:
+                return (
+                    f"{currency} "
+                    f"{float(value or 0):,.2f}"
+                )
+            except (TypeError, ValueError):
+                return f"{currency} 0.00"
+
+        def draw_text(
+            text,
+            x,
+            y_position,
+            size=10,
+        ):
+            pdf.setFont(
+                "Helvetica",
+                size,
+            )
+
+            pdf.drawString(
+                x,
+                y_position,
+                str(text),
+            )
+
+        pdf.setFont(
+            "Helvetica-Bold",
+            20,
+        )
+
+        pdf.drawString(
+            left_margin,
+            y,
+            "AUMVEDA",
+        )
+
+        y -= 28
+
+        pdf.setFont(
+            "Helvetica-Bold",
+            16,
+        )
+
+        pdf.drawString(
+            left_margin,
+            y,
+            "INVOICE",
+        )
+
+        y -= 35
+
+        draw_text(
+            f"Order Number: "
+            f"{order.get('order_number') or str(order_id)}",
+            left_margin,
+            y,
+        )
+
+        y -= 18
+
+        draw_text(
+            f"Order Date: "
+            f"{order.get('created_at') or '-'}",
+            left_margin,
+            y,
+        )
+
+        y -= 18
+
+        draw_text(
+            f"Payment Status: "
+            f"{order.get('payment_status') or '-'}",
+            left_margin,
+            y,
+        )
+
+        y -= 30
+
+        pdf.setFont(
+            "Helvetica-Bold",
+            10,
+        )
+
+        pdf.drawString(
+            left_margin,
+            y,
+            "Product",
+        )
+
+        pdf.drawString(
+            330,
+            y,
+            "Qty",
+        )
+
+        pdf.drawString(
+            380,
+            y,
+            "Price",
+        )
+
+        pdf.drawString(
+            470,
+            y,
+            "Total",
+        )
+
+        y -= 8
+
+        pdf.line(
+            left_margin,
+            y,
+            right_margin,
+            y,
+        )
+
+        y -= 18
+
+        pdf.setFont(
+            "Helvetica",
+            9,
+        )
+
+        for item in order_items:
+
+            product_name = (
+                item.get("product_name")
+                or "Product"
+            )
+
+            variant_name = item.get(
+                "variant_name"
+            )
+
+            if variant_name:
+                product_name = (
+                    f"{product_name} - "
+                    f"{variant_name}"
+                )
+
+            if len(product_name) > 48:
+                product_name = (
+                    product_name[:45] + "..."
+                )
+
+            quantity = (
+                item.get("quantity") or 0
+            )
+
+            unit_price = (
+                item.get("unit_price") or 0
+            )
+
+            total_price = item.get(
+                "total_price"
+            )
+
+            if total_price is None:
+                try:
+                    total_price = (
+                        float(unit_price)
+                        * int(quantity)
+                    )
+                except (
+                    TypeError,
+                    ValueError,
+                ):
+                    total_price = 0
+
+            pdf.drawString(
+                left_margin,
+                y,
+                str(product_name),
+            )
+
+            pdf.drawRightString(
+                350,
+                y,
+                str(quantity),
+            )
+
+            pdf.drawRightString(
+                455,
+                y,
+                money(unit_price),
+            )
+
+            pdf.drawRightString(
+                right_margin,
+                y,
+                money(total_price),
+            )
+
+            y -= 18
+
+            if y < 100:
+
+                pdf.showPage()
+
+                y = page_height - 50
+
+                pdf.setFont(
+                    "Helvetica-Bold",
+                    10,
+                )
+
+                pdf.drawString(
+                    left_margin,
+                    y,
+                    "Product",
+                )
+
+                pdf.drawString(
+                    330,
+                    y,
+                    "Qty",
+                )
+
+                pdf.drawString(
+                    380,
+                    y,
+                    "Price",
+                )
+
+                pdf.drawString(
+                    470,
+                    y,
+                    "Total",
+                )
+
+                y -= 20
+
+                pdf.setFont(
+                    "Helvetica",
+                    9,
+                )
+
+        y -= 10
+
+        pdf.line(
+            left_margin,
+            y,
+            right_margin,
+            y,
+        )
+
+        y -= 25
+
+        summary_x = 360
+        value_x = right_margin
+
+        pdf.setFont(
+            "Helvetica",
+            10,
+        )
+
+        pdf.drawString(
+            summary_x,
+            y,
+            "Subtotal",
+        )
+
+        pdf.drawRightString(
+            value_x,
+            y,
+            money(order.get("subtotal")),
+        )
+
+        y -= 18
+
+        pdf.drawString(
+            summary_x,
+            y,
+            "Shipping",
+        )
+
+        pdf.drawRightString(
+            value_x,
+            y,
+            money(order.get("shipping")),
+        )
+
+        y -= 18
+
+        if order.get("coupon_code"):
+            pdf.drawString(
+                summary_x,
+                y,
+                "Coupon",
+            )
+            pdf.drawRightString(
+                value_x,
+                y,
+                str(order["coupon_code"]),
+            )
+            y -= 18
+
+        if float(order.get("discount") or 0) > 0:
+            pdf.drawString(
+                summary_x,
+                y,
+                (
+                    "Coupon discount"
+                    if order.get("coupon_code")
+                    else "Discount"
+                ),
+            )
+
+            pdf.drawRightString(
+                value_x,
+                y,
+                money(order.get("discount")),
+            )
+
+            y -= 18
+
+        pdf.drawString(
+            summary_x,
+            y,
+            "Tax",
+        )
+
+        pdf.drawRightString(
+            value_x,
+            y,
+            money(order.get("tax")),
+        )
+
+        y -= 24
+
+        pdf.setFont(
+            "Helvetica-Bold",
+            11,
+        )
+
+        pdf.drawString(
+            summary_x,
+            y,
+            "Total",
+        )
+
+        pdf.drawRightString(
+            value_x,
+            y,
+            money(order.get("total_amount")),
+        )
+
+        y -= 45
+
+        pdf.setFont(
+            "Helvetica",
+            10,
+        )
+
+        pdf.drawString(
+            left_margin,
+            y,
+            "Thank you for shopping with AUMVEDA.",
+        )
+
+        pdf.save()
+
+        pdf_buffer.seek(0)
+
+        filename = (
+            f"invoice-"
+            f"{order.get('order_number') or str(order_id)}"
+            f".pdf"
+        )
+
+        return Response(
+            content=pdf_buffer.getvalue(),
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition":
+                    f'attachment; filename="{filename}"'
+            },
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception(
+            "Failed to generate customer invoice: "
+            "order_id=%s customer_id=%s",
+            order_id,
+            customer_id,
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=(
+                "Failed to generate invoice. "
+                "Please try again."
+            ),
+        )
+
+
+# ============================================================
+# GET SINGLE ORDER
+# ============================================================
+
+@router.get("/{order_id}")
+def get_order(
+    order_id: UUID,
+    customer_id: str = Depends(get_current_customer_id),
+):
+
+    try:
+        order = get_order_detail(str(order_id), customer_id)
+        if order is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Order not found.",
+            )
+        return {
+            "status": "success",
+            "data": order,
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception(
+            "GET ORDER FAILED: order_id=%s customer_id=%s",
+            order_id, customer_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load order details. Please try again.",
+        )
+
+
+# ============================================================
+# CREATE ADMIN NOTIFICATION
+# ============================================================
+
+def create_admin_order_notification(
+    order: dict,
+):
+    return notify_admin_order(order)
