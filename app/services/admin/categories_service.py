@@ -1,13 +1,26 @@
 
+import logging
 import re
-from uuid import UUID
+from io import BytesIO
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
+from PIL import Image
 
 from app.core.security import get_current_admin
 from app.core.supabase import supabase
 
+
+logger = logging.getLogger(__name__)
+
+CATEGORY_IMAGE_BUCKET = "site_assets"
+CATEGORY_IMAGE_MAX_BYTES = 5 * 1024 * 1024
+CATEGORY_IMAGE_TYPES = {
+    "image/jpeg": ("jpg", "JPEG"),
+    "image/png": ("png", "PNG"),
+    "image/webp": ("webp", "WEBP"),
+}
 
 
 class CategoryFields(BaseModel):
@@ -304,3 +317,144 @@ def delete_category(category_id: UUID):
         raise
     except Exception as exc:
         raise check_database_error(exc) from exc
+
+
+async def upload_category_image(
+    category_id: UUID,
+    file: UploadFile,
+):
+    category_id_text = str(category_id)
+
+    try:
+        category = (
+            supabase.table("categories")
+            .select("id")
+            .eq("id", category_id_text)
+            .maybe_single()
+            .execute()
+        )
+    except Exception as exc:
+        logger.exception(
+            "Unable to load category %s before image upload",
+            category_id_text,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to prepare the category image upload.",
+        ) from exc
+
+    if not category.data:
+        raise HTTPException(
+            status_code=404,
+            detail="Category not found.",
+        )
+
+    content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+    image_type = CATEGORY_IMAGE_TYPES.get(content_type)
+    if not image_type:
+        raise HTTPException(
+            status_code=415,
+            detail="Choose a valid JPG, PNG, or WebP image.",
+        )
+
+    content = await file.read(CATEGORY_IMAGE_MAX_BYTES + 1)
+    if not content:
+        raise HTTPException(
+            status_code=400,
+            detail="Choose an image file to upload.",
+        )
+    if len(content) > CATEGORY_IMAGE_MAX_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Category images must be 5 MB or smaller.",
+        )
+
+    extension, expected_format = image_type
+    try:
+        with Image.open(BytesIO(content)) as image:
+            if image.format != expected_format:
+                raise HTTPException(
+                    status_code=415,
+                    detail="Image content does not match its file type.",
+                )
+            image.verify()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded file is not a valid image.",
+        ) from exc
+
+    storage_path = (
+        f"categories/{category_id_text}/{uuid4()}.{extension}"
+    )
+    try:
+        supabase.storage.from_(CATEGORY_IMAGE_BUCKET).upload(
+            storage_path,
+            content,
+            {
+                "content-type": content_type,
+                "upsert": "false",
+            },
+        )
+        image_url = (
+            supabase.storage
+            .from_(CATEGORY_IMAGE_BUCKET)
+            .get_public_url(storage_path)
+        )
+        if (
+            not isinstance(image_url, str)
+            or not image_url.startswith(("http://", "https://"))
+        ):
+            raise RuntimeError("Storage returned an invalid public image URL")
+    except Exception as exc:
+        try:
+            supabase.storage.from_(CATEGORY_IMAGE_BUCKET).remove(
+                [storage_path]
+            )
+        except Exception:
+            logger.exception(
+                "Unable to clean up category image upload %s",
+                storage_path,
+            )
+        logger.exception(
+            "Unable to upload category image for %s",
+            category_id_text,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to upload category image.",
+        ) from exc
+
+    try:
+        result = (
+            supabase.table("categories")
+            .update({"image_url": image_url})
+            .eq("id", category_id_text)
+            .select("*")
+            .maybe_single()
+            .execute()
+        )
+        if not result.data:
+            raise RuntimeError("Category image URL was not saved")
+    except Exception as exc:
+        try:
+            supabase.storage.from_(CATEGORY_IMAGE_BUCKET).remove(
+                [storage_path]
+            )
+        except Exception:
+            logger.exception(
+                "Unable to clean up category image after database failure: %s",
+                storage_path,
+            )
+        logger.exception(
+            "Unable to save category image URL for %s",
+            category_id_text,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Image uploaded, but the category could not be updated.",
+        ) from exc
+
+    return result.data

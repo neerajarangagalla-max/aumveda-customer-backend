@@ -2,7 +2,7 @@
 import re
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.security import get_current_admin
@@ -76,6 +76,14 @@ def create_category(payload: CategoryCreate):
 @router.patch("/{category_id}")
 def update_category(category_id: UUID, payload: CategoryUpdate):
     return _admin_service.update_category(category_id, payload)
+
+
+@router.post("/{category_id}/image")
+async def upload_category_image(
+    category_id: UUID,
+    file: UploadFile = File(...),
+):
+    return await _admin_service.upload_category_image(category_id, file)
 
 
 @router.delete("/{category_id}")
