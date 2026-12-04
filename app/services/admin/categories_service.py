@@ -433,10 +433,10 @@ async def upload_category_image(
             .update({"image_url": image_url})
             .eq("id", category_id_text)
             .select("*")
-            .maybe_single()
             .execute()
         )
-        if not result.data:
+        rows = result.data or []
+        if not rows:
             raise RuntimeError("Category image URL was not saved")
     except Exception as exc:
         try:
@@ -457,4 +457,4 @@ async def upload_category_image(
             detail="Image uploaded, but the category could not be updated.",
         ) from exc
 
-    return result.data
+    return rows[0]
