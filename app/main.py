@@ -155,7 +155,7 @@ async def audit_vendor_mutations(request: Request, call_next):
                 "method": request.method.lower(),
                 "route": route_path,
             },
-            notify_admins=False,
+            notify_admins=activity_type != "vendor_notification_action",
         )
     except HTTPException as exc:
         logger.exception(
