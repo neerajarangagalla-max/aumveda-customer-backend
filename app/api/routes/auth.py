@@ -209,12 +209,6 @@ async def forgot_password(payload: ForgotPasswordRequest):
 
 @router.post("/reset-password")
 async def reset_password(payload: ResetPasswordRequest):
-    if len(payload.password) < 6:
-        raise HTTPException(
-            status_code=400,
-            detail="Password must contain at least 6 characters.",
-        )
-
     try:
         user = update_password(payload.access_token, payload.password)
 

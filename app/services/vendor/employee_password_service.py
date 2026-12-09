@@ -276,8 +276,7 @@ def reset_vendor_employee_password(
     # --------------------------------------------------------
     # 2. VALIDATE PASSWORD
     #
-    # No application-specific password length limit.
-    # Supabase Auth applies its configured requirements.
+    # Enforce the application password policy.
     #
     # Do not trim or log password values.
     # --------------------------------------------------------

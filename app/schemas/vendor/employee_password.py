@@ -7,8 +7,6 @@ The Vendor Owner chooses a new employee password.
 
 The password is never stored in application tables
 or returned in API responses.
-
-Supabase Auth enforces its configured password policy.
 """
 
 from pydantic import (
