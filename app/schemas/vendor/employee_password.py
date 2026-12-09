@@ -15,7 +15,10 @@ from pydantic import (
     BaseModel,
     Field,
     SecretStr,
+    field_validator,
 )
+
+from app.core.password_policy import validate_password
 
 
 class VendorEmployeePasswordResetRequest(BaseModel):
@@ -23,10 +26,19 @@ class VendorEmployeePasswordResetRequest(BaseModel):
         ...,
         description=(
             "New password selected by the Vendor Owner. "
-            "Must be nonempty. Supabase Auth enforces "
-            "the configured password policy."
+            "Must contain at least 8 characters, an uppercase "
+            "letter, a number, and a special character."
         ),
     )
+
+    @field_validator("new_password")
+    @classmethod
+    def enforce_password_policy(
+        cls,
+        value: SecretStr,
+    ) -> SecretStr:
+        validate_password(value.get_secret_value())
+        return value
 
 
 class VendorEmployeePasswordResetResponse(BaseModel):

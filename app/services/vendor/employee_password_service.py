@@ -36,6 +36,7 @@ from uuid import UUID
 from fastapi import HTTPException, status
 
 from app.core.supabase import supabase_admin
+from app.core.password_policy import validate_password
 
 
 logger = logging.getLogger(
@@ -287,10 +288,12 @@ def reset_vendor_employee_password(
             "A valid new password is required.",
         )
 
-    if len(new_password) == 0:
+    try:
+        validate_password(new_password)
+    except ValueError as exc:
         raise _error(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "New password cannot be empty.",
+            str(exc),
         )
 
     # --------------------------------------------------------

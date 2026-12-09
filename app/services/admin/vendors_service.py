@@ -5,8 +5,9 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
+from app.core.password_policy import validate_password
 from app.core.security import get_current_admin
 from app.core.supabase import supabase, supabase_admin
 
@@ -62,9 +63,14 @@ class CreateVendorRequest(BaseModel):
 
     password: str = Field(
         ...,
-        min_length=6,
+        min_length=8,
         max_length=100,
     )
+
+    @field_validator("password")
+    @classmethod
+    def enforce_password_policy(cls, value: str) -> str:
+        return validate_password(value)
 
     legal_name: str | None = Field(
         default=None,

@@ -2,9 +2,10 @@
 import logging
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from app.core.config import settings
+from app.core.password_policy import validate_password
 from app.core.supabase import supabase_admin, supabase_auth
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,11 @@ class ForgotPasswordRequest(BaseModel):
 class ResetPasswordRequest(BaseModel):
     access_token: str = Field(..., min_length=1)
     password: str = Field(..., min_length=8, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def enforce_password_policy(cls, value: str) -> str:
+        return validate_password(value)
 
 
 

@@ -35,7 +35,9 @@ from email.message import EmailMessage
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
+
+from app.core.password_policy import validate_password
 from supabase import create_client
 
 from app.core.config import settings
@@ -85,6 +87,11 @@ class ResetPasswordPayload(BaseModel):
         min_length=8,
         max_length=128,
     )
+
+    @field_validator("new_password")
+    @classmethod
+    def enforce_password_policy(cls, value: str) -> str:
+        return validate_password(value)
 
 
 def _normalize_email(email):

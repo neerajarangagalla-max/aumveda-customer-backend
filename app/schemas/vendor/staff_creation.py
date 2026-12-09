@@ -15,6 +15,8 @@ from pydantic import (
     field_validator,
 )
 
+from app.core.password_policy import validate_password
+
 
 class VendorStaffCreateRequest(BaseModel):
     model_config = ConfigDict(
@@ -56,10 +58,7 @@ class VendorStaffCreateRequest(BaseModel):
     ) -> SecretStr:
         password = value.get_secret_value()
 
-        if not password:
-            raise ValueError(
-                "Employee password cannot be empty."
-            )
+        validate_password(password)
 
         return value
 

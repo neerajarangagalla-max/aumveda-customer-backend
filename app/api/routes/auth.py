@@ -1,7 +1,8 @@
 import logging
 from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from app.core.security import get_current_user
+from app.core.password_policy import validate_password
 from app.services.customer.auth_service import (
     get_profile as load_profile,
     login,
@@ -22,7 +23,12 @@ logger = logging.getLogger(__name__)
 class RegisterRequest(BaseModel):
         name: str = Field(..., min_length=1, max_length=255)
         email: EmailStr
-        password: str
+        password: str = Field(..., min_length=8)
+
+        @field_validator("password")
+        @classmethod
+        def enforce_password_policy(cls, value: str) -> str:
+            return validate_password(value)
 
 
 class LoginRequest(BaseModel):
@@ -40,7 +46,12 @@ class ForgotPasswordRequest(BaseModel):
 
 class ResetPasswordRequest(BaseModel):
         access_token: str
-        password: str
+        password: str = Field(..., min_length=8)
+
+        @field_validator("password")
+        @classmethod
+        def enforce_password_policy(cls, value: str) -> str:
+            return validate_password(value)
 
 
 @router.post("/register")
@@ -52,12 +63,6 @@ async def register_user(payload: RegisterRequest):
                 raise HTTPException(
                     status_code=400,
                     detail="Name is required.",
-                )
-
-            if len(payload.password) < 6:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Password must contain at least 6 characters.",
                 )
 
             response = register(payload.email, payload.password, full_name)
