@@ -21,6 +21,7 @@ from app.api.admin import (
     support as admin_support,
     content_management as admin_content_management,
     faqs as admin_faqs,
+    auth as admin_auth,
 )
 
 from app.api.routes import (
@@ -94,3 +95,4 @@ api_router.include_router(admin_notifications.router)
 api_router.include_router(admin_support.router)
 api_router.include_router(admin_content_management.router)
 api_router.include_router(admin_faqs.router)
+api_router.include_router(admin_auth.router)
