@@ -1,4 +1,58 @@
-from app.core.supabase import supabase
+import logging
+from datetime import datetime, timezone
+
+from fastapi import HTTPException, status
+
+from app.core.supabase import supabase, supabase_admin
+
+logger = logging.getLogger(__name__)
+
+CUSTOMER_PUSH_TOKEN_TABLE_NAME = "customer_push_tokens"
+
+
+def register_customer_push_token(
+    customer_id: str,
+    expo_push_token: str,
+    platform: str,
+):
+    token = expo_push_token.strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A device push token is required.",
+        )
+
+    try:
+        (
+            supabase_admin
+            .table(CUSTOMER_PUSH_TOKEN_TABLE_NAME)
+            .upsert(
+                {
+                    "expo_push_token": token,
+                    "customer_id": customer_id,
+                    "platform": platform,
+                    "updated_at": datetime.now(
+                        timezone.utc
+                    ).isoformat(),
+                },
+                on_conflict="expo_push_token",
+            )
+            .execute()
+        )
+
+        return {
+            "status": "success",
+            "message": "Customer device push token registered.",
+        }
+
+    except Exception as exc:
+        logger.exception(
+            "Unable to register customer push token."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to register this device for notifications.",
+        ) from exc
 
 
 def list_notifications(customer_id: str, limit: int, offset: int):

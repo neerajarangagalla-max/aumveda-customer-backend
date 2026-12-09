@@ -37,6 +37,12 @@ def _vendor_action_audit_config(
     if route_path.startswith(api_prefix):
         route_path = route_path[len(api_prefix):] or "/"
 
+    if route_path in {
+        "/vendor/notifications/device-token",
+        "/vendor/notifications/web-subscription",
+    }:
+        return None
+
     route_groups = (
         (
             "/vendor/profile/change-requests",

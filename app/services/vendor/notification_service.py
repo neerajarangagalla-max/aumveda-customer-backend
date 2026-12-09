@@ -3,6 +3,7 @@ AUMVEDA Vendor Backend
 Vendor Notification Service
 
 Features:
+- Vendor device push token registration
 - Personal notification listing
 - Pagination and filtering
 - Unread notification count
@@ -17,6 +18,7 @@ Security:
 """
 
 import logging
+from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
 
@@ -43,6 +45,8 @@ NOTIFICATION_FIELDS = (
 OWNER_ONLY_NOTIFICATION_TYPE = (
     "employee_password_request"
 )
+
+PUSH_TOKEN_TABLE_NAME = "vendor_push_tokens"
 
 
 def _recipient_scope(
@@ -85,6 +89,54 @@ def _database_error(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Notification service temporarily unavailable.",
     )
+
+
+# ============================================================
+# DEVICE PUSH TOKEN REGISTRATION
+# ============================================================
+
+def register_vendor_push_token(
+    user_id: str,
+    vendor_id: str,
+    expo_push_token: str,
+    platform: str,
+):
+    token = expo_push_token.strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A device push token is required.",
+        )
+
+    try:
+        (
+            supabase_admin
+            .table(PUSH_TOKEN_TABLE_NAME)
+            .upsert(
+                {
+                    "expo_push_token": token,
+                    "user_id": user_id,
+                    "vendor_id": vendor_id,
+                    "platform": platform,
+                    "updated_at": datetime.now(
+                        timezone.utc
+                    ).isoformat(),
+                },
+                on_conflict="expo_push_token",
+            )
+            .execute()
+        )
+
+        return {
+            "status": "success",
+            "message": "Device push token registered.",
+        }
+
+    except Exception as exc:
+        raise _database_error(
+            "register_device_push_token",
+            exc,
+        ) from exc
 
 
 # ============================================================

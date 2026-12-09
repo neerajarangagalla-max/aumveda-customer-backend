@@ -1,13 +1,19 @@
 import logging
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from app.api.routes.orders import get_current_customer_id
 from app.services.customer.notifications_service import (
     list_notifications,
     mark_all_read,
     mark_read,
+    register_customer_push_token,
+)
+from app.services.web_push_subscription_service import (
+    register_web_push_subscription,
 )
 
 logger = logging.getLogger(__name__)
@@ -16,6 +22,43 @@ router = APIRouter(
     prefix="/notifications",
     tags=["Customer Notifications"],
 )
+
+
+class RegisterCustomerDeviceTokenPayload(BaseModel):
+    expo_push_token: str = Field(
+        min_length=1,
+        max_length=255,
+    )
+    platform: Literal["android", "ios"]
+
+
+class RegisterWebPushSubscriptionPayload(BaseModel):
+    subscription: dict[str, Any]
+
+
+@router.post("/device-token")
+def register_customer_device_token(
+    payload: RegisterCustomerDeviceTokenPayload,
+    customer_id: str = Depends(get_current_customer_id),
+):
+    return register_customer_push_token(
+        customer_id=customer_id,
+        expo_push_token=payload.expo_push_token,
+        platform=payload.platform,
+    )
+
+
+@router.post("/web-subscription")
+def register_customer_web_push_subscription(
+    payload: RegisterWebPushSubscriptionPayload,
+    customer_id: str = Depends(get_current_customer_id),
+):
+    return register_web_push_subscription(
+        recipient_id=customer_id,
+        recipient_role="customer",
+        vendor_id=None,
+        subscription=payload.subscription,
+    )
 
 
 @router.get("")
