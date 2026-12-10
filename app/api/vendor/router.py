@@ -16,7 +16,7 @@ Security:
 - Static Team routes are registered before dynamic routes.
 - Each router is registered exactly once.
 """
-
+import os
 from fastapi import APIRouter
 
 from app.core.config import settings
