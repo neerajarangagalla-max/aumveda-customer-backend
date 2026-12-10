@@ -17,10 +17,9 @@ Security:
 - Each router is registered exactly once.
 """
 
-import os
-
 from fastapi import APIRouter
 
+from app.core.config import settings
 from app.api.vendor import (
     auth,
     activity,
@@ -222,11 +221,7 @@ if EMPLOYEE_PASSWORD_REQUESTS_ENABLED:
 # ============================================================
 
 OWNER_PASSWORD_RECOVERY_ENABLED = (
-    os.getenv(
-        "AUMVEDA_ENABLE_OWNER_PASSWORD_RECOVERY",
-        "false",
-    ).strip().lower()
-    == "true"
+    settings.enable_owner_password_recovery
 )
 
 if OWNER_PASSWORD_RECOVERY_ENABLED:

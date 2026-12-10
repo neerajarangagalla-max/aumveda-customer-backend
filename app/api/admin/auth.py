@@ -35,6 +35,13 @@ class ResetPasswordRequest(BaseModel):
 async def forgot_password(payload: ForgotPasswordRequest):
     email = str(payload.email).strip().lower()
 
+    if not settings.admin_reset_url:
+        logger.error("ADMIN_RESET_URL is not configured")
+        raise HTTPException(
+            status_code=500,
+            detail="Admin password reset is not configured.",
+        )
+
     generic_response = {
         "status": "success",
         "message": (

@@ -1,6 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,7 +26,24 @@ class Settings(BaseSettings):
 
     frontend_url: str = "http://localhost:5173"
     mobile_reset_url: str = "aumveda://reset-password"
+    admin_reset_url: str = ""
     vendor_invite_redirect_url: str = ""
+    enable_owner_password_recovery: bool = Field(
+        default=False,
+        validation_alias="AUMVEDA_ENABLE_OWNER_PASSWORD_RECOVERY",
+    )
+    vendor_web_reset_url: str = Field(
+        default="",
+        validation_alias="AUMVEDA_VENDOR_WEB_RESET_URL",
+    )
+    vendor_mobile_reset_url: str = Field(
+        default="",
+        validation_alias="AUMVEDA_VENDOR_MOBILE_RESET_URL",
+    )
+    vendor_reset_base_url: str = Field(
+        default="",
+        validation_alias="AUMVEDA_VENDOR_RESET_BASE_URL",
+    )
 
     cors_origins: str = ""
 

@@ -23,7 +23,6 @@ Keep this router disabled until:
 """
 
 import logging
-import os
 import smtplib
 import ssl
 import threading
@@ -32,7 +31,9 @@ import uuid
 
 from collections import defaultdict, deque
 from email.message import EmailMessage
+from typing import Literal
 from urllib.parse import urlencode
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, EmailStr, Field, field_validator
@@ -76,7 +77,7 @@ _email_last_request = {}
 
 class RequestLinkPayload(BaseModel):
     email: EmailStr
-
+    platform: Literal["web", "mobile"] = "mobile"
 
 
 
@@ -194,46 +195,67 @@ def _allow_request(ip_address, email):
         return True
 
 
-def _recovery_base_url():
+def _recovery_base_url(platform="mobile"):
     """
-    Examples:
-
-    Development build:
-    aumveda-vendor://reset-password
-
-    Production:
-    https://vendor.example.com/reset-password
-
-    Do not use HTTP for production recovery links.
+    Get the allowlisted redirect target for the client
+    requesting the reset link.
     """
 
-    value = os.getenv(
-        "AUMVEDA_VENDOR_RESET_BASE_URL",
-        "",
-    ).strip()
+    if platform == "web":
+        value = settings.vendor_web_reset_url.strip()
+    elif platform == "mobile":
+        value = (
+            settings.vendor_mobile_reset_url.strip()
+            or settings.vendor_reset_base_url.strip()
+        )
+    else:
+        raise ValueError("Unsupported recovery platform.")
 
     if not value:
         raise RuntimeError(
-            "Vendor recovery redirect URL is not configured."
+            f"Vendor {platform} recovery URL is not configured."
         )
 
-    if (
-        value.startswith("https://")
-        or value.startswith(
-            "aumveda-vendor://reset-password"
-        )
-    ):
-        return value
+    parts = urlsplit(value)
 
-    raise RuntimeError(
-        "Vendor recovery redirect URL must use "
-        "HTTPS or the configured app scheme."
-    )
+    if platform == "mobile":
+        if (
+            not parts.scheme
+            or parts.scheme in {"http", "https"}
+            or parts.netloc != "reset-password"
+            or parts.path not in ("", "/")
+        ):
+            raise RuntimeError(
+                "Vendor mobile recovery URL must use a custom "
+                "scheme and target reset-password."
+            )
+    else:
+        allowed_web_url = (
+            parts.scheme == "https"
+            and bool(parts.netloc)
+        ) or (
+            parts.scheme == "http"
+            and parts.hostname in {"localhost", "127.0.0.1"}
+        )
+
+        if not allowed_web_url or not parts.path.rstrip("/").endswith(
+            "/reset-password"
+        ):
+            raise RuntimeError(
+                "Vendor web recovery URL must use HTTPS and end "
+                "with /reset-password."
+            )
+
+    if parts.query or parts.fragment or parts.username or parts.password:
+        raise RuntimeError(
+            "Vendor recovery URL must not contain credentials, "
+            "query parameters, or fragments."
+        )
+
+    return value
 
 
 def _build_reset_link(token_hash):
-    from urllib.parse import urlsplit, urlunsplit
-
     base_url = _recovery_base_url()
     parts = urlsplit(base_url)
 
@@ -362,13 +384,17 @@ def request_owner_password_link(
         if not owner_id:
             return generic_response
 
+        redirect_url = _recovery_base_url(
+            payload.platform
+        )
+
         # Supabase sends the recovery email directly.
         # This is available only after Owner eligibility
         # has been checked above.
         supabase_admin.auth.reset_password_for_email(
             email,
             {
-                "redirect_to": _recovery_base_url(),
+                "redirect_to": redirect_url,
             },
         )
 
