@@ -51,10 +51,7 @@ def _get_invitation_redirect() -> str:
     # Allow HTTP only for local development.
     if (
         parsed.scheme == "http"
-        and parsed.hostname not in {
-            "localhost",
-            "127.0.0.1",
-        }
+        and parsed.hostname not in settings.allowed_http_redirect_hosts
     ):
         raise _service_unavailable(
             "Production invitation URLs must use HTTPS."

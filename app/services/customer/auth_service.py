@@ -49,9 +49,15 @@ def get_profile(user_id: str):
 
 
 def request_password_reset(email: str):
+    redirect_url = settings.mobile_reset_url.strip()
+    if not redirect_url:
+        raise RuntimeError(
+            "Customer mobile reset URL is not configured."
+        )
+
     return supabase_auth.auth.reset_password_for_email(
         email,
-        {"redirect_to": settings.mobile_reset_url},
+        {"redirect_to": redirect_url},
     )
 
 

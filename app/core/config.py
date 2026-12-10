@@ -13,10 +13,10 @@ class Settings(BaseSettings):
     app_name: str = "AUMVEDA Backend"
     app_env: str = "development"
 
-    host: str = "0.0.0.0"
-    port: int = 8001
+    host: str = Field(min_length=1)
+    port: int = Field(gt=0, le=65535)
 
-    api_v1_prefix: str = "/api/v1"
+    api_v1_prefix: str = Field(min_length=1)
 
     supabase_url: str
 
@@ -24,8 +24,18 @@ class Settings(BaseSettings):
     supabase_secret_key: str | None = None
     supabase_service_role_key: str | None = None
 
-    frontend_url: str = "http://localhost:5173"
-    mobile_reset_url: str = "aumveda://reset-password"
+    mobile_reset_url: str = Field(
+        default="",
+        validation_alias="MOBILE_RESET_URL",
+    )
+    vendor_branding_bucket: str = Field(
+        default="",
+        validation_alias="VENDOR_BRANDING_BUCKET",
+    )
+    http_redirect_hosts: str = Field(
+        default="",
+        validation_alias="ALLOWED_HTTP_REDIRECT_HOSTS",
+    )
     admin_reset_url: str = ""
     vendor_invite_redirect_url: str = ""
     enable_owner_password_recovery: bool = Field(
@@ -61,6 +71,14 @@ class Settings(BaseSettings):
             for origin in self.cors_origins.split(",")
             if origin.strip()
         ]
+
+    @property
+    def allowed_http_redirect_hosts(self) -> set[str]:
+        return {
+            host.strip().lower().rstrip(".")
+            for host in self.http_redirect_hosts.split(",")
+            if host.strip()
+        }
 
     @property
     def auth_client_key(self) -> str:

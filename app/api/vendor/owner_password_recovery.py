@@ -235,7 +235,7 @@ def _recovery_base_url(platform="mobile"):
             and bool(parts.netloc)
         ) or (
             parts.scheme == "http"
-            and parts.hostname in {"localhost", "127.0.0.1"}
+            and parts.hostname in settings.allowed_http_redirect_hosts
         )
 
         if not allowed_web_url or not parts.path.rstrip("/").endswith(

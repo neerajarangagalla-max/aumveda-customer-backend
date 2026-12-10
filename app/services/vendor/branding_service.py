@@ -13,11 +13,11 @@ Policy:
 """
 
 import logging
-import os
 import uuid
 
 from fastapi import HTTPException, UploadFile, status
 
+from app.core.config import settings
 from app.core.supabase import supabase_admin
 
 
@@ -29,11 +29,6 @@ logger = logging.getLogger(
 # ============================================================
 # STORAGE CONFIGURATION
 # ============================================================
-
-BUCKET_NAME = os.getenv(
-    "VENDOR_BRANDING_BUCKET",
-    "vendor_images",
-).strip()
 
 ALLOWED_CONTENT_TYPES = {
     "image/jpeg": ".jpg",
@@ -57,6 +52,16 @@ def _storage_error() -> HTTPException:
             "Verify the configured Supabase Storage bucket."
         ),
     )
+
+
+def _get_bucket_name() -> str:
+    bucket_name = settings.vendor_branding_bucket.strip()
+    if not bucket_name:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Vendor branding storage bucket is not configured.",
+        )
+    return bucket_name
 
 
 def _database_error() -> HTTPException:
@@ -199,11 +204,13 @@ def _build_storage_path(
 # ============================================================
 
 def _get_public_url(path: str) -> str:
+    bucket_name = _get_bucket_name()
+
     try:
         result = (
             supabase_admin
             .storage
-            .from_(BUCKET_NAME)
+            .from_(bucket_name)
             .get_public_url(path)
         )
 
@@ -351,6 +358,7 @@ async def upload_vendor_branding_image(
         request_type=normalized_type,
         extension=extension,
     )
+    bucket_name = _get_bucket_name()
 
     # --------------------------------------------------------
     # 1. UPLOAD TO SUPABASE STORAGE
@@ -360,7 +368,7 @@ async def upload_vendor_branding_image(
         (
             supabase_admin
             .storage
-            .from_(BUCKET_NAME)
+            .from_(bucket_name)
             .upload(
                 path=storage_path,
                 file=content,
@@ -377,7 +385,7 @@ async def upload_vendor_branding_image(
             "bucket=%s",
             vendor_id,
             normalized_type,
-            BUCKET_NAME,
+            bucket_name,
         )
         raise _storage_error() from None
 
